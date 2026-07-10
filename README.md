@@ -80,6 +80,25 @@ Expect high variance on AIME (30 problems!) — always compare avg@n, n≥8, sam
 - Full-vocab KL is computed in **position chunks** so the fp32 `[B, T, 151k]` tensors never
   materialize all at once.
 
+## Reproduction status (single H100, 2026-07-10 — in progress)
+
+100-step run (`out/opsd_run1`, paper defaults) vs base Qwen3-1.7B, our eval harness:
+
+| checkpoint | AIME25 avg@8 | notes |
+|---|---|---|
+| base       | 40.4 | 28.7k-token budget; identical (40.42, 2/240 truncated) at the paper's 38.9k budget |
+| step 40    | 40.0 | 28.7k budget |
+| step 60    | 40.0 | 28.7k budget |
+| **step 100** | **42.1** | 28.7k budget; full-budget rerun pending |
+
+Observations so far: +1.7 avg@8 over base (vs the paper's +7.2 avg@12 from a
+best-of-5-checkpoints selection, whose own fkl ablation swings 43.9→41.1 between
+steps 50→100). Our baseline is 3.7pts above theirs. Training itself matches the
+paper's fingerprints (unclipped teacher/student fKL ≈ 0.85 on rollouts, heavy-tailed
+per-token KL, grad-norm 0.15→0.05 over 100 steps, rollout lengths grow ~25k→31k/batch).
+Next: full-budget step-100 eval, AIME24/HMMT25 A/B, longer run with fast-proxy
+checkpoint selection, n=16 on finalists.
+
 ## Files
 
 - `train.py` — the whole OPSD loop (~400 lines): data, rollouts, dual scoring, loss, LoRA updates.
