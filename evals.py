@@ -30,7 +30,7 @@ def main():
     p.add_argument("--n", type=int, default=8)
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--top_p", type=float, default=0.95)
-    p.add_argument("--max_new_tokens", type=int, default=28672)
+    p.add_argument("--max_new_tokens", type=int, default=38912)  # paper protocol; fits 40960 ctx
     p.add_argument("--thinking", type=lambda s: s.lower() in ("1", "true", "yes"), default=True)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--seed", type=int, default=0)
@@ -61,7 +61,7 @@ def main():
         golds.append(parse(f"\\boxed{{{gold}}}" if a_col else str(gold)))
 
     llm = LLM(model=args.model, gpu_memory_utilization=args.gpu_frac, dtype="bfloat16",
-              max_model_len=args.max_new_tokens + 4096, seed=args.seed,
+              max_model_len=min(args.max_new_tokens + 2048, 40960), seed=args.seed,
               enable_lora=bool(args.adapter), max_lora_rank=64)
     sampling = SamplingParams(n=args.n, temperature=args.temperature, top_p=args.top_p,
                               max_tokens=args.max_new_tokens, seed=args.seed)
@@ -70,10 +70,11 @@ def main():
     t0 = time.time()
     outs = llm.generate(prompts, sampling, lora_request=lora_req)
 
-    per_problem, correct_total, sample_total = [], 0, 0
+    per_problem, correct_total, sample_total, truncated = [], 0, 0, 0
     for gold, out in zip(golds, outs):
         ok = 0
         for cand in out.outputs:
+            truncated += int(cand.finish_reason == "length")
             try:
                 ok += int(verify(gold, parse(cand.text)))
             except Exception:
@@ -89,14 +90,15 @@ def main():
         "n": args.n, "temperature": args.temperature, "thinking": args.thinking,
         "max_new_tokens": args.max_new_tokens, "num_problems": len(golds),
         f"avg@{args.n}": acc, "per_problem": per_problem,
+        "truncated_frac": truncated / max(sample_total, 1),
         "wall_s": round(time.time() - t0, 1),
     }
     os.makedirs(args.out, exist_ok=True)
     path = os.path.join(args.out, f"{name}.json")
     with open(path, "w") as f:
         json.dump(result, f, indent=2)
-    print(f"\n{args.bench} avg@{args.n} = {acc:.4f}  ({len(golds)} problems, "
-          f"{time.time() - t0:.0f}s) -> {path}")
+    print(f"\n{args.bench} avg@{args.n} = {acc:.4f}  (truncated {truncated}/{sample_total}, "
+          f"{len(golds)} problems, {time.time() - t0:.0f}s) -> {path}")
 
 
 if __name__ == "__main__":
