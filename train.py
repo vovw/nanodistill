@@ -5,8 +5,7 @@ The model teaches itself. Each step:
   1. sample rollouts y ~ p_theta(.|problem)                       [student view, vLLM]
   2. score y under p_frozen(.|problem, reference solution)        [teacher view = same
      initial weights + privileged info; LoRA adapters disabled]
-  3. minimize per-token forward KL(teacher || student), either over the full
-     vocabulary or the teacher's top-k tokens plus an exact tail bucket,
+  3. minimize per-token forward KL(teacher || student) over the full vocabulary,
      with each pointwise contribution clipped at tau.
 
 Faithful to "Self-Distilled Reasoner" (arXiv:2601.18734) and its official repo
@@ -43,10 +42,9 @@ class Config:
     # objective: generalized JSD with beta=0 == forward KL(teacher || student)
     beta: float = 0.0
     token_clip: float = 0.05     # pointwise (per-vocab-entry) divergence clip, tau
-    distill_top_k: int = 0       # 0 = full vocab; >0 = teacher top-k + tail bucket
     temperature: float = 1.1     # rollout sampling temp; logits are scaled by it too
     top_p: float = 0.95
-    top_k: int = 20              # rollout sampling top-k (not distill_top_k)
+    top_k: int = 20              # rollout sampling top-k
     max_new_tokens: int = 1024   # short on-policy rollouts are enough (paper Fig. 5)
     student_thinking: bool = False
     teacher_thinking: bool = True
@@ -138,24 +136,10 @@ def balanced_prompt_shards(prompts, n_shards, weights=None):
 # loss: token-averaged generalized JSD, pointwise-clipped
 
 
-def topk_with_tail_log_probs(student_logits, teacher_logits, k, temperature):
-    """Teacher top-k tokens plus one bucket containing all omitted probability."""
-    s, t = student_logits.float() / temperature, teacher_logits.float() / temperature
-    if k <= 0 or k >= t.shape[-1]:
-        return F.log_softmax(s, -1), F.log_softmax(t, -1)
-    ids = t.topk(k, dim=-1).indices
-    tail = torch.ones_like(t, dtype=torch.bool).scatter_(-1, ids, False)
-    def project(x):
-        top = x.gather(-1, ids)
-        other = x.masked_fill(~tail, -torch.inf).logsumexp(-1, keepdim=True)
-        return F.log_softmax(torch.cat([top, other], -1), -1)
-    return project(s), project(t)
-
-
-def jsd_loss(student_logits, teacher_logits, beta, tau, temperature, top_k=0):
+def jsd_loss(student_logits, teacher_logits, beta, tau, temperature):
     """[N, V] completion logits -> per-position divergence [N]."""
-    s, t = topk_with_tail_log_probs(
-        student_logits, teacher_logits, top_k, temperature)
+    s = F.log_softmax(student_logits.float() / temperature, -1)
+    t = F.log_softmax(teacher_logits.float() / temperature, -1)
     if beta == 0.0:      # forward KL(teacher || student)
         pointwise = F.kl_div(s, t, reduction="none", log_target=True)
     elif beta == 1.0:    # reverse KL(student || teacher)
@@ -173,8 +157,6 @@ def jsd_loss(student_logits, teacher_logits, beta, tau, temperature, top_k=0):
 
 def main():
     cfg = parse_config()
-    if cfg.distill_top_k < 0:
-        raise ValueError("distill_top_k must be >= 0 (0 means full vocabulary)")
     if cfg.gpus < 1 or torch.cuda.device_count() < cfg.gpus:
         raise ValueError("gpus must be positive and no greater than the visible GPU count")
     if cfg.vllm_gpu_frac <= 0:
@@ -326,8 +308,7 @@ def main():
                 for c0 in range(0, sl.shape[0], cfg.logit_chunk):
                     per_pos.append(jsd_loss(sl[c0:c0 + cfg.logit_chunk],
                                             tl[c0:c0 + cfg.logit_chunk],
-                                            cfg.beta, cfg.token_clip, cfg.temperature,
-                                            cfg.distill_top_k))
+                                            cfg.beta, cfg.token_clip, cfg.temperature))
                 per_pos = torch.cat(per_pos)
                 mb_loss = mb_loss + per_pos.mean() / n_seq
             mb_loss.backward()
