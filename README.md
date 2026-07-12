@@ -47,6 +47,7 @@ uv pip install vllm transformers datasets accelerate peft math-verify wandb
 ```bash
 python train.py                      # defaults = paper's Qwen3-1.7B recipe
 python train.py --max_steps=100 --batch_size=32 --lr=5e-6   # override anything
+python train.py --distill_top_k=64   # teacher top-64 tokens + one exact tail bucket
 ```
 
 The defaults follow the paper: Qwen3-1.7B, LoRA r=64/α=128 on all proj layers,
@@ -56,6 +57,24 @@ forward KL (β=0) on the **full vocabulary** with pointwise clip τ=0.05, teache
 at the initial policy, ~100 steps. Training data: the paper's own
 [`siyanzhao/Openthoughts_math_30k_opsd`](https://huggingface.co/datasets/siyanzhao/Openthoughts_math_30k_opsd)
 (OpenThoughts math problems + reference solutions).
+
+### Top-k distillation
+
+`--distill_top_k=K` changes the distillation objective from the full vocabulary to the
+teacher's top-K tokens plus one tail bucket. The tail bucket contains the exact summed
+probability of every omitted token under both teacher and student, so the projected
+distributions remain normalized and no probability mass is discarded. `0` (the default)
+means full-vocabulary distillation. This option is separate from `--top_k`, which controls
+rollout sampling.
+
+Run matched ablations concurrently across local GPUs:
+
+```bash
+python ablate_topk.py --top-ks 0,4,16,64,256 --gpus 0,1,2,3,4 \
+  --max-steps 100 -- --batch_size=32 --max_new_tokens=1024
+```
+
+Each run writes its config, checkpoints, and a log under `out/topk_ablation/`.
 
 ## Eval
 
@@ -102,6 +121,7 @@ checkpoint selection, n=16 on finalists.
 ## Files
 
 - `train.py` — the whole OPSD loop (~400 lines): data, rollouts, dual scoring, loss, LoRA updates.
+- `ablate_topk.py` — launch matched top-k runs concurrently across isolated GPUs.
 - `evals.py` — vLLM batch eval on AIME24/25, HMMT-Feb-25, MATH-500 with math-verify grading.
 
 ## Roadmap / extensions (the rest of the 2026 self-distillation family)
