@@ -47,6 +47,7 @@ uv pip install vllm transformers datasets accelerate peft math-verify wandb
 ```bash
 python train.py                      # defaults = paper's Qwen3-1.7B recipe
 python train.py --max_steps=100 --batch_size=32 --lr=5e-6   # override anything
+python train.py --gpus=8             # 7× vLLM data parallel, training on GPU 7
 ```
 
 The defaults follow the paper: Qwen3-1.7B, LoRA r=64/α=128 on all proj layers,
@@ -75,6 +76,10 @@ Expect high variance on AIME (30 problems!) — always compare avg@n, n≥8, sam
 
 - **vLLM colocate** (`gpu_memory_utilization≈0.35`) serves rollouts; the LoRA adapter is
   saved and hot-swapped into vLLM every step, so generation is always on-policy.
+- With `--gpus=N`, the last GPU trains and the other N-1 GPUs run data-parallel vLLM
+  replicas (`gpu_memory_utilization=0.85`). Requests are length-balanced across
+  replicas, and dedicated replicas use CUDA graphs for faster decode. `--gpus=2`
+  gives one GPU to each role.
 - **One copy of base weights** on the training side: the student is base+LoRA; the teacher
   is the same module with `disable_adapter()` + `no_grad` — the frozen initial policy, free.
 - Full-vocab KL is computed in **position chunks** so the fp32 `[B, T, 151k]` tensors never

@@ -5,8 +5,8 @@ The model teaches itself. Each step:
   1. sample rollouts y ~ p_theta(.|problem)                       [student view, vLLM]
   2. score y under p_frozen(.|problem, reference solution)        [teacher view = same
      initial weights + privileged info; LoRA adapters disabled]
-  3. minimize per-token forward KL(teacher || student) over the full vocab,
-     each pointwise contribution clipped at tau.
+  3. minimize per-token forward KL(teacher || student) over the full vocabulary,
+     with each pointwise contribution clipped at tau.
 
 Faithful to "Self-Distilled Reasoner" (arXiv:2601.18734) and its official repo
 (github.com/siyan-zhao/OPSD), squeezed onto a single GPU: vLLM colocated for
@@ -18,6 +18,7 @@ Run: python train.py [--key=value ...]
 """
 
 import argparse
+import concurrent.futures
 import dataclasses
 import json
 import math
@@ -43,7 +44,7 @@ class Config:
     token_clip: float = 0.05     # pointwise (per-vocab-entry) divergence clip, tau
     temperature: float = 1.1     # rollout sampling temp; logits are scaled by it too
     top_p: float = 0.95
-    top_k: int = 20
+    top_k: int = 20              # rollout sampling top-k
     max_new_tokens: int = 1024   # short on-policy rollouts are enough (paper Fig. 5)
     student_thinking: bool = False
     teacher_thinking: bool = True
@@ -63,7 +64,8 @@ class Config:
     lora_dropout: float = 0.0
 
     # memory
-    vllm_gpu_frac: float = 0.35
+    gpus: int = 1                # last GPU trains; the rest are vLLM data-parallel replicas
+    vllm_gpu_frac: float = 0.0   # 0 = auto (0.35 colocated, 0.85 dedicated)
     max_prompt_len: int = 2048   # teacher prompt incl. reference solution
     logit_chunk: int = 128       # positions per full-vocab loss chunk
 
@@ -114,13 +116,30 @@ def teacher_prompt(tok, problem, solution, thinking):
                                    add_generation_prompt=True, enable_thinking=thinking)
 
 
+def balanced_prompt_shards(prompts, n_shards, weights=None):
+    """Split prompts across workers while keeping estimated prefill balanced."""
+    if n_shards < 1:
+        raise ValueError("n_shards must be positive")
+    if weights is not None and len(weights) != len(prompts):
+        raise ValueError("weights must have one entry per prompt")
+    shards = [[] for _ in range(min(n_shards, len(prompts)))]
+    loads = [0] * len(shards)
+    load_for = weights if weights is not None else [len(prompt) for prompt in prompts]
+    for index in sorted(range(len(prompts)), key=load_for.__getitem__, reverse=True):
+        shard = min(range(len(shards)), key=loads.__getitem__)
+        shards[shard].append((index, prompts[index]))
+        loads[shard] += load_for[index]
+    return shards
+
+
 # ----------------------------------------------------------------------------
-# loss: token-averaged generalized JSD over the full vocab, pointwise-clipped
+# loss: token-averaged generalized JSD, pointwise-clipped
+
 
 def jsd_loss(student_logits, teacher_logits, beta, tau, temperature):
-    """[N, V] logits at positions whose targets are completion tokens -> scalar-ish [N]."""
-    s = F.log_softmax(student_logits.float() / temperature, dim=-1)
-    t = F.log_softmax(teacher_logits.float() / temperature, dim=-1)
+    """[N, V] completion logits -> per-position divergence [N]."""
+    s = F.log_softmax(student_logits.float() / temperature, -1)
+    t = F.log_softmax(teacher_logits.float() / temperature, -1)
     if beta == 0.0:      # forward KL(teacher || student)
         pointwise = F.kl_div(s, t, reduction="none", log_target=True)
     elif beta == 1.0:    # reverse KL(student || teacher)
@@ -138,23 +157,37 @@ def jsd_loss(student_logits, teacher_logits, beta, tau, temperature):
 
 def main():
     cfg = parse_config()
+    if cfg.gpus < 1 or torch.cuda.device_count() < cfg.gpus:
+        raise ValueError("gpus must be positive and no greater than the visible GPU count")
+    if cfg.vllm_gpu_frac <= 0:
+        cfg.vllm_gpu_frac = 0.35 if cfg.gpus == 1 else 0.85
+    if cfg.batch_size < 1 or cfg.micro_batch_size < 1:
+        raise ValueError("batch_size and micro_batch_size must be positive")
     os.makedirs(cfg.out_dir, exist_ok=True)
     torch.manual_seed(cfg.seed)
-    device = "cuda"
+    generation_gpus = max(1, cfg.gpus - 1)
+    device = f"cuda:{cfg.gpus - 1}"
 
     run = None
     if cfg.wandb_project:
         import wandb
         run = wandb.init(project=cfg.wandb_project, config=dataclasses.asdict(cfg))
 
-    # ---- vLLM colocated generator (rollouts), LoRA hot-swapped each step
+    # ---- vLLM generator(s), LoRA hot-swapped each step
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
 
-    llm = LLM(model=cfg.model, gpu_memory_utilization=cfg.vllm_gpu_frac,
-              enable_lora=True, max_lora_rank=cfg.lora_r,
-              max_model_len=cfg.max_prompt_len + cfg.max_new_tokens,
-              dtype="bfloat16", seed=cfg.seed, enforce_eager=True)
+    llms = [
+        LLM(model=cfg.model, gpu_memory_utilization=cfg.vllm_gpu_frac,
+            enable_lora=True, max_lora_rank=cfg.lora_r,
+            max_model_len=cfg.max_prompt_len + cfg.max_new_tokens,
+            dtype="bfloat16", seed=cfg.seed,
+            # CUDA graphs substantially improve decode throughput. Keep eager
+            # mode for the colocated single-GPU configuration to leave room for
+            # the Transformers training model.
+            enforce_eager=(cfg.gpus == 1), device_ids=[gpu])
+        for gpu in range(generation_gpus)
+    ]
     sampling = SamplingParams(temperature=cfg.temperature, top_p=cfg.top_p, top_k=cfg.top_k,
                               max_tokens=cfg.max_new_tokens, seed=None)
 
@@ -162,6 +195,7 @@ def main():
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    torch.cuda.set_device(device)
     tok = AutoTokenizer.from_pretrained(cfg.model)
     base = AutoModelForCausalLM.from_pretrained(cfg.model, dtype=torch.bfloat16,
                                                 attn_implementation="sdpa").to(device)
@@ -204,19 +238,37 @@ def main():
             input_ids[r, L - len(s):] = torch.tensor(s)
             attn[r, L - len(s):] = 1
         input_ids, attn = input_ids.to(device), attn.to(device)
-        ctx = torch.enable_grad() if use_adapter else torch.no_grad()
-        with ctx:
-            if use_adapter:
+        if use_adapter:
+            out = model(input_ids=input_ids, attention_mask=attn).logits
+        else:
+            with model.disable_adapter(), torch.inference_mode():
                 out = model(input_ids=input_ids, attention_mask=attn).logits
-            else:
-                with model.disable_adapter(), torch.no_grad():
-                    out = model(input_ids=input_ids, attention_mask=attn).logits
         picked = []
         for r, (p, c) in enumerate(zip(prompt_ids_list, comp_ids_list)):
             n = len(p) + len(c)
             start = L - n + len(p) - 1          # position predicting first completion token
-            picked.append(out[r, start:start + len(c)])
+            # Clone the selected range so prompt logits can be released before
+            # the next view is scored. This lowers the peak live activation set.
+            picked.append(out[r, start:start + len(c)].clone())
         return picked
+
+    generation_pool = concurrent.futures.ThreadPoolExecutor(max_workers=generation_gpus)
+
+    def generate(prompts, lora_req, prompt_lengths):
+        def run(job):
+            gpu, indexed_batch = job
+            indices, batch = zip(*indexed_batch)
+            outputs = llms[gpu].generate(
+                list(batch), sampling, lora_request=lora_req, use_tqdm=False)
+            return indices, outputs
+
+        shards = balanced_prompt_shards(prompts, generation_gpus, prompt_lengths)
+        results = generation_pool.map(run, enumerate(shards))
+        outputs = [None] * len(prompts)
+        for indices, batch in results:
+            for index, output in zip(indices, batch):
+                outputs[index] = output
+        return outputs
 
     ptable = dataclasses.asdict(cfg)
     with open(os.path.join(cfg.out_dir, "config.json"), "w") as f:
@@ -229,21 +281,22 @@ def main():
         rows = next(gen)
         s_prompts = [student_prompt(tok, r["problem"], cfg.student_thinking) for r in rows]
         t_prompts = [teacher_prompt(tok, r["problem"], r["solution"], cfg.teacher_thinking) for r in rows]
+        s_prompt_ids = [tok(p, add_special_tokens=False)["input_ids"] for p in s_prompts]
 
         # 1) on-policy rollouts from the current student
         lora_req = LoRARequest("student", step, adapter_dir) if adapter_dir else None
-        outs = llm.generate(s_prompts, sampling, lora_request=lora_req, use_tqdm=False)
+        outs = generate(s_prompts, lora_req, [len(ids) for ids in s_prompt_ids])
         comp_ids = [list(o.outputs[0].token_ids) for o in outs]
 
         # drop degenerate empty rollouts
         keep = [i for i, c in enumerate(comp_ids) if len(c) > 0]
-        s_ids = [tok(s_prompts[i], add_special_tokens=False)["input_ids"] for i in keep]
+        s_ids = [s_prompt_ids[i] for i in keep]
         t_ids = [tok(t_prompts[i], add_special_tokens=False)["input_ids"][-cfg.max_prompt_len:] for i in keep]
         comp_ids = [comp_ids[i] for i in keep]
 
         # 2+3) dual scoring + loss, micro-batched; token-mean per sequence, mean over batch
         opt.zero_grad(set_to_none=True)
-        total_loss, total_kl_raw, n_seq = 0.0, 0.0, len(comp_ids)
+        total_loss, n_seq = torch.zeros((), device=device), len(comp_ids)
         mb = cfg.micro_batch_size
         for lo in range(0, n_seq, mb):
             hi = min(lo + mb, n_seq)
@@ -258,9 +311,8 @@ def main():
                                             cfg.beta, cfg.token_clip, cfg.temperature))
                 per_pos = torch.cat(per_pos)
                 mb_loss = mb_loss + per_pos.mean() / n_seq
-                total_kl_raw += float(per_pos.mean()) / n_seq
             mb_loss.backward()
-            total_loss += float(mb_loss)
+            total_loss = total_loss + mb_loss.detach()
             del s_logits, t_logits
         gnorm = torch.nn.utils.clip_grad_norm_(
             [p for p in model.parameters() if p.requires_grad], cfg.grad_clip)
@@ -275,15 +327,17 @@ def main():
             shutil.rmtree(prev)  # keep disk tidy; save_every checkpoints survive
 
         if step % cfg.log_every == 0:
+            loss_value, gnorm_value = float(total_loss), float(gnorm)
             toks = sum(len(c) for c in comp_ids)
-            msg = (f"step {step:4d} | loss {total_loss:.4f} | gnorm {float(gnorm):.3f} "
+            msg = (f"step {step:4d} | loss {loss_value:.4f} | gnorm {gnorm_value:.3f} "
                    f"| rollout_toks {toks} | {time.time() - t0:.1f}s")
             print(msg, flush=True)
             if run:
-                run.log({"loss": total_loss, "grad_norm": float(gnorm),
+                run.log({"loss": loss_value, "grad_norm": gnorm_value,
                          "rollout_tokens": toks, "step": step})
             t0 = time.time()
 
+    generation_pool.shutdown(wait=True)
     print(f"done. final adapter: {adapter_dir}")
     if run:
         run.finish()
