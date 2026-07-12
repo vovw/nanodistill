@@ -19,6 +19,7 @@ Run: python train.py [--key=value ...]
 """
 
 import argparse
+import concurrent.futures
 import dataclasses
 import json
 import math
@@ -65,7 +66,8 @@ class Config:
     lora_dropout: float = 0.0
 
     # memory
-    vllm_gpu_frac: float = 0.35
+    gpus: int = 1                # last GPU trains; the rest are vLLM data-parallel replicas
+    vllm_gpu_frac: float = 0.0   # 0 = auto (0.35 colocated, 0.85 dedicated)
     max_prompt_len: int = 2048   # teacher prompt incl. reference solution
     logit_chunk: int = 128       # positions per full-vocab loss chunk
 
@@ -157,23 +159,31 @@ def main():
     cfg = parse_config()
     if cfg.distill_top_k < 0:
         raise ValueError("distill_top_k must be >= 0 (0 means full vocabulary)")
+    if cfg.gpus < 1 or torch.cuda.device_count() < cfg.gpus:
+        raise ValueError("gpus must be positive and no greater than the visible GPU count")
+    if cfg.vllm_gpu_frac <= 0:
+        cfg.vllm_gpu_frac = 0.35 if cfg.gpus == 1 else 0.85
     os.makedirs(cfg.out_dir, exist_ok=True)
     torch.manual_seed(cfg.seed)
-    device = "cuda"
+    generation_gpus = max(1, cfg.gpus - 1)
+    device = f"cuda:{cfg.gpus - 1}"
 
     run = None
     if cfg.wandb_project:
         import wandb
         run = wandb.init(project=cfg.wandb_project, config=dataclasses.asdict(cfg))
 
-    # ---- vLLM colocated generator (rollouts), LoRA hot-swapped each step
+    # ---- vLLM generator(s), LoRA hot-swapped each step
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
 
-    llm = LLM(model=cfg.model, gpu_memory_utilization=cfg.vllm_gpu_frac,
-              enable_lora=True, max_lora_rank=cfg.lora_r,
-              max_model_len=cfg.max_prompt_len + cfg.max_new_tokens,
-              dtype="bfloat16", seed=cfg.seed, enforce_eager=True)
+    llms = [
+        LLM(model=cfg.model, gpu_memory_utilization=cfg.vllm_gpu_frac,
+            enable_lora=True, max_lora_rank=cfg.lora_r,
+            max_model_len=cfg.max_prompt_len + cfg.max_new_tokens,
+            dtype="bfloat16", seed=cfg.seed, enforce_eager=True, device_ids=[gpu])
+        for gpu in range(generation_gpus)
+    ]
     sampling = SamplingParams(temperature=cfg.temperature, top_p=cfg.top_p, top_k=cfg.top_k,
                               max_tokens=cfg.max_new_tokens, seed=None)
 
@@ -181,6 +191,7 @@ def main():
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    torch.cuda.set_device(device)
     tok = AutoTokenizer.from_pretrained(cfg.model)
     base = AutoModelForCausalLM.from_pretrained(cfg.model, dtype=torch.bfloat16,
                                                 attn_implementation="sdpa").to(device)
@@ -237,6 +248,20 @@ def main():
             picked.append(out[r, start:start + len(c)])
         return picked
 
+    def generate(prompts, lora_req):
+        def run(job):
+            gpu, batch = job
+            return gpu, llms[gpu].generate(
+                batch, sampling, lora_request=lora_req, use_tqdm=False)
+        jobs = [(gpu, prompts[gpu::generation_gpus])
+                for gpu in range(min(generation_gpus, len(prompts)))]
+        with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
+            results = pool.map(run, jobs)
+        outputs = [None] * len(prompts)
+        for gpu, batch in results:
+            outputs[gpu::generation_gpus] = batch
+        return outputs
+
     ptable = dataclasses.asdict(cfg)
     with open(os.path.join(cfg.out_dir, "config.json"), "w") as f:
         json.dump(ptable, f, indent=2)
@@ -251,7 +276,7 @@ def main():
 
         # 1) on-policy rollouts from the current student
         lora_req = LoRARequest("student", step, adapter_dir) if adapter_dir else None
-        outs = llm.generate(s_prompts, sampling, lora_request=lora_req, use_tqdm=False)
+        outs = generate(s_prompts, lora_req)
         comp_ids = [list(o.outputs[0].token_ids) for o in outs]
 
         # drop degenerate empty rollouts
