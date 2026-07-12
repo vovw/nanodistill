@@ -2,7 +2,7 @@ import unittest
 
 import torch
 
-from train import jsd_loss, topk_with_tail_log_probs
+from train import balanced_prompt_shards, jsd_loss, topk_with_tail_log_probs
 
 
 class TopKDistillationTest(unittest.TestCase):
@@ -59,6 +59,25 @@ class TopKDistillationTest(unittest.TestCase):
             loss = jsd_loss(
                 self.teacher, self.teacher, 0.0, None, 1.1, top_k=k)
             torch.testing.assert_close(loss, torch.zeros_like(loss), atol=1e-6, rtol=0)
+
+
+class PromptShardingTest(unittest.TestCase):
+    def test_shards_preserve_order_and_balance_weighted_load(self):
+        prompts = ["a", "bbbbbbbb", "cc", "dddddd", "eee"]
+        weights = [1, 8, 2, 6, 3]
+        shards = balanced_prompt_shards(prompts, n_shards=2, weights=weights)
+
+        flattened = [index for shard in shards for index, _ in shard]
+        self.assertCountEqual(flattened, range(len(prompts)))
+        self.assertEqual(
+            [prompt for shard in shards for _, prompt in shard],
+            [prompts[index] for shard in shards for index, _ in shard],
+        )
+        loads = [sum(weights[index] for index, _ in shard) for shard in shards]
+        self.assertLessEqual(max(loads) - min(loads), 2)
+
+    def test_empty_input_has_no_shards(self):
+        self.assertEqual(balanced_prompt_shards([], n_shards=4), [])
 
 
 if __name__ == "__main__":
